@@ -170,7 +170,7 @@ const KEY = 'knock.v1', DEMO_BUILD = !!window.KNOCK_DEMO;
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const starter = (trade, name) => ({ id: uid(), name: TRADES[trade].name + ' pitch', trade, text: TRADES[trade].script.replaceAll('{name}', name), points: [...TRADES[trade].points], claims: [] });
 const objectionsFor = trade => [...OBJECTIONS.map(o => ['all', ...o]), ...TRADES[trade].objections.map(o => [trade, ...o])].map(([t, say, move]) => ({ id: uid(), trade: t, say, move, heard: 0 }));
-const fresh = () => ({ v: 2, ready: false, role: '', name: '', last: '', phone: '', trade: 'fiber', auth: null, crew: null, scripts: [], cur: '', objections: [], log: [], tip: null, outbox: [], shifts: {}, sentShifts: {}, consent: false, key: '', model: '', voice: '', level: 'Normal', fs: 24, demo: false });
+const fresh = () => ({ v: 2, ready: false, role: '', name: '', last: '', phone: '', trade: 'fiber', auth: null, was: '', crew: null, scripts: [], cur: '', objections: [], log: [], tip: null, outbox: [], shifts: {}, sentShifts: {}, consent: false, key: '', model: '', voice: '', level: 'Normal', fs: 24, demo: false });
 let S = fresh(), saveFailed = false;
 /* bring over anyone who used the first version */
 function upgrade(j) {
@@ -181,7 +181,10 @@ function upgrade(j) {
   return s;
 }
 try { const j = JSON.parse(localStorage.getItem(KEY)); if (j && Array.isArray(j.scripts) && !DEMO_BUILD) S = upgrade(j); } catch {}
-const save = () => { if (S.demo) return; try { localStorage.setItem(KEY, JSON.stringify(S)); saveFailed = false; } catch { saveFailed = true; } };
+/* Accounts you're logged in to but not using right now. Each one keeps its own login, scripts and unsent runs. */
+const SHELF = 'knock.others', shelf = () => { try { const a = JSON.parse(localStorage.getItem(SHELF)); return Array.isArray(a) ? a.filter(x => x?.auth?.email) : []; } catch { return []; } }, setShelf = a => a.length ? localStorage.setItem(SHELF, JSON.stringify(a)) : localStorage.removeItem(SHELF);
+let leaving = false; // true while the page reloads into another account, so nothing late can overwrite it
+const save = () => { if (S.demo || leaving) return; try { localStorage.setItem(KEY, JSON.stringify(S)); saveFailed = false; } catch { saveFailed = true; } };
 const script = () => S.scripts.find(s => s.id === S.cur) || S.scripts[0];
 const myObjections = () => S.objections.filter(o => !o.trade || o.trade === 'all' || o.trade === (script()?.trade || S.trade));
 const dayOf = t => new Date(t).toDateString();
@@ -402,7 +405,7 @@ async function logIn(email, password) { const r = await http('/auth/v1/token?gra
 let renewing = null;
 async function bearer() {
   if (!S.auth) throw new Oops('Log in first.'); if (S.auth.exp - Date.now() > 60000) return S.auth.access;
-  renewing ||= (async () => { const r = await http('/auth/v1/token?grant_type=refresh_token', { refresh_token: S.auth.refresh }); if (r.ok) { keep(r.j); return S.auth.access; } if (r.status < 500 && r.status !== 429) { S.auth = null; save(); setTimeout(() => go('login')); throw new Oops('Log in again to keep going.'); } throw new Oops('Couldn\'t connect. Try again.'); })().finally(() => renewing = null); return renewing;
+  renewing ||= (async () => { const r = await http('/auth/v1/token?grant_type=refresh_token', { refresh_token: S.auth.refresh }); if (r.ok) { keep(r.j); return S.auth.access; } if (r.status < 500 && r.status !== 429) { S.was = S.auth.email; S.auth = null; save(); setTimeout(() => go('login')); throw new Oops('Log in again to keep going.'); } throw new Oops('Couldn\'t connect. Try again.'); })().finally(() => renewing = null); return renewing;
 }
 /* like http, but logged in. Renews the login once if the server says it's too old. */
 async function authed(path, body, o = {}) { let r = await http(path, body, { ...o, bearer: await bearer() }); if (r.status === 401 && S.auth) { S.auth.exp = 0; r = await http(path, body, { ...o, bearer: await bearer() }); } return r; }
@@ -413,7 +416,7 @@ async function askServer(contents, system) {
     throw new Oops({ daily: 'That\'s a lot of practice. You\'re out of grades until tomorrow.', busy: 'Grading is busy. Wait a minute and try again.', login: 'Log out and back in, then try again.', size: 'That recording was too long to grade.' }[r.j.error] || 'Grading isn\'t working right now. Try again soon.'); }
   throw new Oops(bad ? 'The grade came back jumbled. Try again.' : 'Try again.');
 }
-let syncing = false, bookT = 0;
+let syncing = false, bookT = 0, bookDue = false;
 async function sync() {
   if (S.demo || syncing || !signedIn() || !TEAM.url) return;
   const who = S.auth.email, runs = S.outbox.slice(0, 100), days = Object.keys(S.shifts).filter(d => JSON.stringify(S.shifts[d]) !== S.sentShifts[d]).slice(0, 50); if (!runs.length && !days.length) return;
@@ -423,7 +426,16 @@ async function sync() {
   if (more) sync();
 }
 /* scripts and objections follow the person to a new phone */
-const pushBook = () => { if (S.demo || !signedIn() || S.role !== 'rep' || !TEAM.url) return; clearTimeout(bookT); bookT = setTimeout(() => rpc('save_book', { p_book: { scripts: S.scripts, objections: S.objections, cur: S.cur } }).catch(() => {}), 1500); };
+const pushBook = () => { if (S.demo || !signedIn() || S.role !== 'rep' || !TEAM.url) return; clearTimeout(bookT); bookDue = true; bookT = setTimeout(sendBook, 1500); };
+const sendBook = () => { clearTimeout(bookT); bookDue = false; return rpc('save_book', { p_book: { scripts: S.scripts, objections: S.objections, cur: S.cur } }).catch(() => {}); };
+/* Moves to another logged-in account, or to the welcome screen to add one. Reloading drops anything still running for the old one. */
+async function useAccount(email = '', keepMine = true) {
+  const soon = p => Promise.race([Promise.resolve(p).catch(() => {}), new Promise(r => setTimeout(r, 2500))]);
+  if (keepMine && S.auth) { if (bookDue) await soon(sendBook()); await soon(sync()); } if (renewing) await soon(renewing);
+  const all = shelf(), next = all.find(x => x.auth.email === email), rest = all.filter(x => x !== next && x.auth.email !== S.auth?.email); if (keepMine && S.auth) rest.unshift(S);
+  try { setShelf(rest); if (next) localStorage.setItem(KEY, JSON.stringify(next)); else localStorage.removeItem(KEY); } catch { throw new Oops('This phone is out of storage.'); }
+  leaving = true; location.reload();
+}
 addEventListener('online', sync);
 const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
 
@@ -546,7 +558,9 @@ const waiting = m => `<div class="wait" role="status"><i class="spin"></i>${m}</
 const blank = () => DEMO_BUILD ? { role: '', first: 'Alex', last: 'Rivera', email: 'alex@example.com', phone: '(555) 010-0142', password: 'sample-password', trade: 'fiber', company: 'Tampa crew', code: '' } : { role: '', first: '', last: '', email: '', phone: '', password: '', trade: '', company: '', code: '' };
 let F = blank();
 V.welcome = el => {
-  el.innerHTML = `<h1 class="brand">${LOGO}Knock</h1><div class="wel">${door()}</div><div class="col" style="gap:12px"><button class="btn main wide" data-r="rep">I'm a rep</button><button class="btn wide" data-r="manager">I'm a manager</button><button class="txt wide" data-go="login">Have an account? <b>Log in</b></button></div>`;
+  const saved = DEMO_BUILD || S.auth ? [] : shelf();
+  el.innerHTML = `<h1 class="brand">${LOGO}Knock</h1><div class="wel">${door()}</div><div class="col" style="gap:12px"><button class="btn main wide" data-r="rep">I'm a rep</button><button class="btn wide" data-r="manager">I'm a manager</button><button class="txt wide" data-go="login">Have an account? <b>Log in</b></button>${saved.length ? `<button class="txt wide" id="bk">${saved.length === 1 ? `Back to ${esc(saved[0].name)}, ${roleName(saved[0].role)}` : 'Your accounts'}</button>` : ''}</div>`;
+  if ($('#bk')) $('#bk').onclick = () => saved.length === 1 ? useAccount(saved[0].auth.email).catch(e => toast(oops(e))) : accounts();
   el.querySelectorAll('[data-r]').forEach(b => b.onclick = () => { F.role = b.dataset.r; go('signup'); });
 };
 const steps = (to, n, of) => `<div class="head"><button class="ib" data-go="${to}" aria-label="Back">${I('arrow-left')}</button><div class="prog" role="img" aria-label="Step ${n} of ${of}"><i style="width:${100 * n / of}%"></i></div><span style="width:44px"></span></div>`;
@@ -576,7 +590,7 @@ async function finish(info = {}) {
   let p = await rpc('me'), said = '';
   if (p.none) { if (!info.first) { F = { ...blank(), ...info }; return go('signup'); } const r = await rpc('save_profile', { p_role: info.role === 'manager' ? 'manager' : 'rep', p_first: info.first, p_last: info.last || '', p_phone: info.phone || '', p_trade: info.trade || 'other' }); if (r.error) throw new Oops('Check your details and try again.');
     if (info.role === 'manager') await rpc('make_crew', { p_name: info.company }); else if (info.code) { const j = await rpc('join_crew', { p_code: info.code }); if (j.error) said = joinErr(j.error); } p = await rpc('me'); }
-  const mine = S.auth, local = S.role === 'rep' && S.scripts.length ? S : null; S = { ...fresh(), ...(local || {}), auth: mine, ready: true, role: p.role, name: p.first, last: p.last, phone: p.phone, trade: TRADES[p.trade] ? p.trade : 'other', crew: p.crew, consent: info.consent ?? local?.consent ?? false };
+  const mine = S.auth, others = shelf(), old = others.find(x => x.auth.email === mine.email) || S, local = old.role === 'rep' && old.scripts.length && (!old.was || old.was === mine.email) ? old : null; if (old !== S) setShelf(others.filter(x => x !== old)); S = { ...fresh(), ...(local || {}), auth: mine, was: '', ready: true, role: p.role, name: p.first, last: p.last, phone: p.phone, trade: TRADES[p.trade] ? p.trade : 'other', crew: p.crew, consent: info.consent ?? local?.consent ?? false };
   if (p.role === 'rep') { if (p.book?.scripts?.length) { const add = (a, b) => [...a, ...b.filter(x => !a.some(y => y.id === x.id))]; S.scripts = add(p.book.scripts, S.scripts); S.objections = add(p.book.objections || [], S.scripts === p.book.scripts ? [] : S.objections.filter(o => !(p.book.objections || []).some(q => q.say === o.say))); S.cur = p.book.cur; } if (!S.scripts.length) { S.scripts = [starter(S.trade, S.name)]; S.objections = objectionsFor(S.trade); S.cur = S.scripts[0].id; }
     const have = new Set(S.log.map(l => l.id)); S.log = [...S.log, ...p.runs.filter(r => !have.has(r[0])).map(([id, t, mode, score, secs]) => ({ id, t, mode, score: score ?? 0, graded: score !== null, secs, script: S.cur }))].sort((a, b) => a.t - b.t).slice(-400); for (const [d, doors, sales] of p.shifts) S.shifts[d] ||= { doors, sales }; }
   data = null; F = blank(); save(); go(home()); sync(); pushBook(); if (said) toast(said);
@@ -584,12 +598,15 @@ async function finish(info = {}) {
 const joinErr = e => ({ code: 'That code didn\'t work.', full: 'That team is full.', role: 'Only reps can join a team.' }[e] || 'That didn\'t work.');
 V.verify = el => { el.innerHTML = `${back('signup')}<div class="mid"><h1>Check your email</h1><p class="soft">We sent a link to ${esc(F.email)}. Tap it, then come back and log in.</p></div><button class="btn main wide" data-go="login">Log in</button>`; };
 V.login = el => {
+  F.email ||= S.was || '';
   el.innerHTML = `${back('welcome')}<form class="col" id="f" novalidate style="gap:18px"><h1>Log in</h1><label>Email<input data-f="email" type="email" inputmode="email" autocomplete="username" autocapitalize="off" value="${esc(F.email)}"></label>${pwField('Password', 'current-password')}<div id="e"></div></form><div class="col" style="gap:4px"><button class="btn main wide" form="f" id="ok">Log in</button><button class="txt wide" id="fg">Forgot password?</button></div>`; bindF(); bindEye();
   $('#f').onsubmit = async e => { e.preventDefault(); if (DEMO_BUILD) { F.role ||= 'rep'; F.consent = true; return demoStart(); } const b = $('#ok'); if (!F.email.trim() || !F.password) return $('#e').innerHTML = note('Add your email and password.'); b.disabled = true; $('#e').innerHTML = ''; try { if (!accountsOn()) throw new Oops('Accounts aren\'t switched on yet. Finish the setup steps first.'); await finish(await logIn(F.email.trim(), F.password)); } catch (x) { if (b.isConnected) { $('#e').innerHTML = note(oops(x)); b.disabled = false; } } };
   $('#fg').onclick = () => sheet('Reset your password', `<label>Email<input id="x" type="email" autocomplete="email" autocapitalize="off" value="${esc(F.email)}"></label><div id="e2" role="status"></div><button class="btn main wide" id="s">Send reset link</button>`, d => $('#s', d).onclick = async () => { if (DEMO_BUILD) return $('#e2', d).textContent = 'This is a preview, so no email was sent.'; try { const r = await http('/auth/v1/recover', { email: $('#x', d).value.trim() }); if (!r.ok) throw authFail(r); $('#e2', d).textContent = 'If that email has an account, a link is on its way.'; } catch (e) { $('#e2', d).innerHTML = note(oops(e)); } });
 };
-V.newpass = el => { F.password = ''; el.innerHTML = `<span></span><form class="col" id="f" novalidate style="gap:18px"><h1>Pick a new password</h1>${pwField('New password', 'new-password')}<div id="e"></div></form><button class="btn main wide" form="f" id="ok">Save</button>`; bindF(); bindEye(); $('#f').onsubmit = async e => { e.preventDefault(); if (F.password.length < 8) return $('#e').innerHTML = note('Use at least 8 characters.'); $('#ok').disabled = true; try { const r = await http('/auth/v1/user', { password: F.password }, { method: 'PUT', bearer: await bearer() }); if (!r.ok) throw authFail(r); await finish(); toast('Password changed'); } catch (x) { $('#e').innerHTML = note(oops(x)); $('#ok').disabled = false; } }; };
+V.newpass = el => { F.password = ''; el.innerHTML = `<span></span><form class="col" id="f" novalidate style="gap:18px"><h1>Pick a new password</h1>${pwField('New password', 'new-password')}<div id="e"></div></form><button class="btn main wide" form="f" id="ok">Save</button>`; bindF(); bindEye(); $('#f').onsubmit = async e => { e.preventDefault(); if (F.password.length < 8) return $('#e').innerHTML = note('Use at least 8 characters.'); $('#ok').disabled = true; try { const r = await http('/auth/v1/user', { password: F.password }, { method: 'PUT', bearer: await bearer() }); if (!r.ok) throw authFail(r); S.auth.email ||= r.j.email || ''; await finish(); toast('Password changed'); } catch (x) { $('#e').innerHTML = note(oops(x)); $('#ok').disabled = false; } }; };
 const signOut = () => { S = fresh(); data = null; F = blank(); clearTimeout(bookT); try { localStorage.removeItem(KEY); } catch {} go('welcome'); };
+/* log out or delete: drop this login, then fall back to another one if there is one */
+const dropAccount = () => { const next = S.demo ? null : shelf().find(x => x.auth.email !== S.auth?.email); return next ? useAccount(next.auth.email, false) : signOut(); };
 
 /* ============================================================
    HOME
@@ -795,15 +812,26 @@ V.sales = withTeam(el => {
 /* ============================================================
    ACCOUNT
    ============================================================ */
+const roleName = r => r === 'manager' ? 'Manager' : 'Rep';
+const accounts = () => {
+  const line = (x, i, on) => { const n = `${x.name} ${x.last || ''}`.trim(); return `<button data-k="${i}"${on ? ' aria-current="true"' : ''}>${av(n)}<span class="tx" style="min-width:0"><span class="nm">${esc(n)}</span><span class="sm" style="overflow-wrap:anywhere">${roleName(x.role)}, ${esc(x.auth?.email || F0.email)}</span></span>${on ? I('check') : ''}</button>`; };
+  const others = S.demo ? [{ ...S, role: S.role === 'manager' ? 'rep' : 'manager' }] : shelf();
+  sheet('Your accounts', `<div class="list">${S.auth || S.demo ? line(S, -1, true) : ''}${others.map((x, i) => line(x, i)).join('')}</div>${S.auth || S.demo ? '<button class="btn wide" id="ad">Add account</button>' : ''}<div id="e2"></div>`, (d, c) => {
+    const move = async (...a) => { d.querySelectorAll('button').forEach(b => b.disabled = true); try { await useAccount(...a); } catch (e) { $('#e2', d).innerHTML = note(oops(e)); d.querySelectorAll('button').forEach(b => b.disabled = false); } };
+    d.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { const x = others[b.dataset.k]; if (!x) return c(); if (S.demo) { c(); F = blank(); F.role = x.role; return demoStart(); } move(x.auth.email); });
+    if ($('#ad', d)) $('#ad', d).onclick = () => { if (S.demo) { c(); return signOut(); } move(); };
+  });
+};
 V.account = (el, a) => {
   let live = true; leave = () => live = false; const rep = S.role === 'rep', row = (id, l, v = '') => `<button id="${id}"><span class="grow">${l}</span><span class="v">${esc(v)}</span>${GO}</button>`, full = `${S.name} ${S.last || ''}`.trim(), again = m => { save(); show('account'); toast(m); };
   el.innerHTML = `<div class="row" style="gap:16px">${av(full, 'b')}<div class="grow"><h1 style="font-size:24px">${esc(full || 'Account')}</h1><p class="soft" style="overflow-wrap:anywhere">${esc(S.auth?.email || (S.demo ? F0.email : 'Not signed in'))}</p></div></div>
-  ${!S.auth && !S.demo && accountsOn() ? '<button class="btn main wide" id="mk">Create an account</button>' : ''}<div class="list">${row('ed', 'Name and phone', S.phone)}${rep ? row('tm', 'Team', S.crew ? S.crew.active === false ? 'Paused' : S.crew.name : 'Join a team') + row('gr', 'AI grading', S.demo || (S.consent && (S.auth || S.key)) ? 'On' : 'Off') + row('vc', 'Homeowner\'s voice') + row('bk', 'Backup') : row('tn', 'Team name', data?.team || '') + row('rf', 'Refresh team')}</div><div class="col" style="gap:4px">${S.auth || S.demo ? '<button class="btn wide" id="out">Log out</button>' : ''}<button class="txt bad wide" id="del">${S.auth || S.demo ? 'Delete account' : 'Delete my data'}</button></div>`;
+  ${!S.auth && !S.demo && accountsOn() ? '<button class="btn main wide" id="mk">Create an account</button>' : ''}<div class="list">${S.auth || S.demo ? row('sw', 'Switch account') : ''}${row('ed', 'Name and phone', S.phone)}${rep ? row('tm', 'Team', S.crew ? S.crew.active === false ? 'Paused' : S.crew.name : 'Join a team') + row('gr', 'AI grading', S.demo || (S.consent && (S.auth || S.key)) ? 'On' : 'Off') + row('vc', 'Homeowner\'s voice') + row('bk', 'Backup') : row('tn', 'Team name', data?.team || '') + row('rf', 'Refresh team')}</div><div class="col" style="gap:4px">${S.auth || S.demo ? '<button class="btn wide" id="out">Log out</button>' : ''}<button class="txt bad wide" id="del">${S.auth || S.demo ? 'Delete account' : 'Delete my data'}</button></div>`;
   if ($('#mk')) $('#mk').onclick = () => { F = { ...blank(), role: 'rep', first: S.name, trade: S.trade }; go('signup'); };
+  if ($('#sw')) $('#sw').onclick = accounts;
   const push = () => S.demo || !S.auth ? {} : rpc('save_profile', { p_role: S.role, p_first: S.name, p_last: S.last || '', p_phone: S.phone, p_trade: S.trade });
   $('#ed').onclick = () => sheet('Name and phone', `<div class="two"><label>First name<input id="x" maxlength="40" value="${esc(S.name)}"></label><label>Last name<input id="y" maxlength="40" value="${esc(S.last || '')}"></label></div><label>Phone<input id="z" type="tel" maxlength="24" value="${esc(S.phone)}"></label><div id="e2"></div><button class="btn main wide" id="s">Save</button>`, (d, c) => $('#s', d).onclick = async () => { const n = $('#x', d).value.trim(), p = $('#z', d).value.trim(); if (!n) return $('#e2', d).innerHTML = note('Add your first name.'); if (!phoneOk(p)) return $('#e2', d).innerHTML = note('Check your phone number.'); const was = [S.name, S.last, S.phone]; S.name = n; S.last = $('#y', d).value.trim(); S.phone = p; try { await push(); c(); if (live) again('Saved'); } catch (e) { [S.name, S.last, S.phone] = was; $('#e2', d).innerHTML = note(oops(e)); } });
-  if ($('#out')) $('#out').onclick = async () => { if (S.demo) return signOut(); $('#out').disabled = true; await sync(); if (S.outbox.length) { sheet('Some runs haven\'t synced', `<p>${pl(S.outbox.length, 'run')} will be lost if you log out now.</p><button class="btn main wide" data-close>Stay logged in</button><button class="txt bad" id="s">Log out anyway</button>`, d => $('#s', d).onclick = signOut); $('#out').disabled = false; return; } try { if (S.role === 'rep') await rpc('save_book', { p_book: { scripts: S.scripts, objections: S.objections, cur: S.cur } }); } catch {} http('/auth/v1/logout?scope=local', {}, { bearer: S.auth?.access }).catch(() => {}); signOut(); };
-  twice($('#del'), 'Tap again to delete everything', async () => { try { if (S.auth) { const r = await rpc('delete_me'); if (!r.ok) throw 0; } signOut(); toast('Deleted'); } catch (e) { toast(oops(e)); } });
+  if ($('#out')) $('#out').onclick = async () => { if (S.demo) return signOut(); $('#out').disabled = true; await sync(); if (S.outbox.length) { sheet('Some runs haven\'t synced', `<p>${pl(S.outbox.length, 'run')} will be lost if you log out now.</p><button class="btn main wide" data-close>Stay logged in</button><button class="txt bad" id="s">Log out anyway</button>`, d => $('#s', d).onclick = dropAccount); $('#out').disabled = false; return; } try { if (S.role === 'rep') await rpc('save_book', { p_book: { scripts: S.scripts, objections: S.objections, cur: S.cur } }); } catch {} await http('/auth/v1/logout?scope=local', {}, { bearer: S.auth?.access, wait: 2500 }).catch(() => {}); dropAccount(); };
+  twice($('#del'), 'Tap again to delete everything', async () => { try { if (S.auth) { const r = await rpc('delete_me'); if (!r.ok) throw 0; } dropAccount(); toast('Deleted'); } catch (e) { toast(oops(e)); } });
   if (!rep) { $('#rf').onclick = () => refresh(); $('#tn').onclick = () => sheet('Team name', `<input id="x" aria-label="Team name" maxlength="60" value="${esc(data?.team || '')}"><button class="btn main wide" id="s">Save</button>`, (d, c) => $('#s', d).onclick = async () => { const n = $('#x', d).value.trim(); if (!n) return; try { if (!S.demo) await rpc('make_crew', { p_name: n }); if (data) data.team = n; c(); again('Saved'); } catch (e) { toast(oops(e)); } }); return; }
   $('#tm').onclick = () => S.crew ? sheet(S.crew.name, `<p>${SEES}</p><button class="txt bad" id="x">Leave team</button>`, (d, c) => twice($('#x', d), 'Tap again to leave', async () => { try { if (!S.demo) await rpc('leave_crew'); S.crew = null; c(); again('You left the team'); } catch (e) { toast(oops(e)); } })) : sheet('Join a team', `<label>Team code<input id="x" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="10"></label><p class="soft sm">${SEES}</p><div id="e2"></div><button class="btn main wide" id="s">Join</button>`, (d, c) => $('#s', d).onclick = async () => { const b = $('#s', d), bad = m => { $('#e2', d).innerHTML = note(m); b.disabled = false; }; if (!$('#x', d).value.trim()) return bad('Type your code.'); b.disabled = true; try { if (S.demo) S.crew = { name: 'Tampa crew', active: true }; else { if (!S.auth) return bad('Create an account first.'); const r = await rpc('join_crew', { p_code: $('#x', d).value }); if (r.error) return bad(joinErr(r.error)); S.crew = { name: r.name, active: true }; } c(); again('You\'re on the team'); } catch (e) { bad(oops(e)); } });
   $('#vc').onclick = () => sheet('Homeowner\'s voice', `<select id="x" aria-label="Voice"><option value="">Phone default</option>${vs().map(v => `<option value="${esc(v.voiceURI)}"${v.voiceURI === S.voice ? ' selected' : ''}>${esc(v.name)}</option>`).join('')}</select><button class="btn main wide" id="s">Hear it</button>`, d => { $('#x', d).onchange = e => { S.voice = e.target.value; save(); }; $('#s', d).onclick = () => speak('Hi. Can I help you?'); });
@@ -846,7 +874,7 @@ function demoStart() {
 /* ---------- start ---------- */
 document.addEventListener('visibilitychange', () => { if (document.hidden) hush(); });
 /* links from confirm and reset emails land here with a login attached */
-const H = new URLSearchParams(location.hash.slice(1)), linked = !DEMO_BUILD && H.get('access_token') && H.get('refresh_token'); if (linked) { S.auth = { access: H.get('access_token'), refresh: H.get('refresh_token'), exp: Date.now() + (+H.get('expires_in') || 3600) * 1000, email: '' }; }
+const H = new URLSearchParams(location.hash.slice(1)), linked = !DEMO_BUILD && H.get('access_token') && H.get('refresh_token'); if (linked) { if (S.auth) try { setShelf([S, ...shelf().filter(x => x.auth.email !== S.auth.email)]); S = fresh(); } catch {} S.auth = { access: H.get('access_token'), refresh: H.get('refresh_token'), exp: Date.now() + (+H.get('expires_in') || 3600) * 1000, email: '' }; }
 const start = linked && H.get('type') === 'recovery' ? 'newpass' : home(); try { history.replaceState({ name: start, arg: null }, '', linked ? location.pathname : undefined); } catch {} show(start); if (linked && start !== 'newpass') { http('/auth/v1/user', undefined, { method: 'GET', bearer: S.auth.access }).then(r => { if (!r.ok) throw 0; S.auth.email = r.j.email || ''; return finish(r.j.user_metadata || {}); }).catch(() => { S.auth = null; go('login'); }); }
 if (S.auth && !linked && S.role === 'rep') rpc('me').then(p => { if (p.none) return; S.crew = p.crew; save(); }).catch(() => {}); sync();
 if (!DEMO_BUILD && 'serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
